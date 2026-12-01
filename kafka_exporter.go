@@ -4,12 +4,14 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -307,7 +309,7 @@ func NewExporter(opts kafkaOpts, topicFilter string, topicExclude string, groupF
 				}
 				config.Net.SASL.TokenProvider = newOauthbearerTokenProvider(&oauth2Config)
 			}
-		case "plain":
+		case "", "plain":
 		default:
 			return nil, fmt.Errorf(
 				`invalid sasl mechanism %q: can only be "scram-sha256", "scram-sha512", "gssapi", "awsiam" or "plain"`,
@@ -338,7 +340,9 @@ func NewExporter(opts kafkaOpts, topicFilter string, topicExclude string, groupF
 		if opts.tlsCAFile != "" {
 			if ca, err := os.ReadFile(opts.tlsCAFile); err == nil {
 				config.Net.TLS.Config.RootCAs = x509.NewCertPool()
-				config.Net.TLS.Config.RootCAs.AppendCertsFromPEM(ca)
+				if !config.Net.TLS.Config.RootCAs.AppendCertsFromPEM(ca) {
+					return nil, fmt.Errorf("no PEM certificates found in tls.ca-file %q", opts.tlsCAFile)
+				}
 			} else {
 				return nil, err
 			}
@@ -503,6 +507,18 @@ func (e *Exporter) collectChans(quit chan struct{}) {
 	e.sgMutex.Unlock()
 }
 
+// topicGone reports whether err means the topic itself was deleted. sarama
+// refreshes metadata before returning ErrUnknownTopicOrPartition and drops the
+// topic from its cache only if the topic is gone; an unknown partition of a
+// live topic is left as is.
+func (e *Exporter) topicGone(topic string, err error) bool {
+	if !errors.Is(err, sarama.ErrUnknownTopicOrPartition) {
+		return false
+	}
+	topics, err := e.client.Topics()
+	return err == nil && !slices.Contains(topics, topic)
+}
+
 func (e *Exporter) collect(ch chan<- prometheus.Metric) {
 	startTime := time.Now()
 	defer func() {
@@ -546,6 +562,7 @@ func (e *Exporter) collect(ch chan<- prometheus.Metric) {
 	brokerOldestOffsetRequests := make(map[int32]*sarama.OffsetRequest)
 
 	// iterate through all topic partitions, group by leader
+topicLoop:
 	for _, topic := range topics {
 		if !e.topicFilter.MatchString(topic) || e.topicExclude.MatchString(topic) {
 			continue
@@ -563,10 +580,23 @@ func (e *Exporter) collect(ch chan<- prometheus.Metric) {
 		offset[topic] = make(map[int32]int64, len(partitions))
 		topicPartitionLeaders[topic] = make(map[int32]int32, len(partitions))
 		e.mu.Unlock()
+		// A topic deleted after the partition list was read fails every remaining
+		// lookup only after metadata retries, seconds per partition, which holds up
+		// the whole collect. Stop walking it as soon as Kafka confirms it is gone.
+		topicGone := func(err error) bool {
+			if !e.topicGone(topic, err) {
+				return false
+			}
+			klog.Warningf("Topic %s no longer exists, skipping its remaining partitions", topic)
+			return true
+		}
 		for _, partition := range partitions {
 			leader, err := e.client.Leader(topic, partition)
 			if err != nil {
 				klog.Errorf("Cannot get leader of topic %s partition %d: %v", topic, partition, err)
+				if topicGone(err) {
+					continue topicLoop
+				}
 				continue
 			}
 			e.mu.Lock()
@@ -592,6 +622,9 @@ func (e *Exporter) collect(ch chan<- prometheus.Metric) {
 			replicas, err := e.client.Replicas(topic, partition)
 			if err != nil {
 				klog.Errorf("Cannot get replicas of topic %s partition %d: %v", topic, partition, err)
+				if topicGone(err) {
+					continue topicLoop
+				}
 			} else {
 				ch <- prometheus.MustNewConstMetric(
 					topicPartitionReplicas, prometheus.GaugeValue, float64(len(replicas)), topic, strconv.FormatInt(int64(partition), 10),
@@ -601,6 +634,9 @@ func (e *Exporter) collect(ch chan<- prometheus.Metric) {
 			inSyncReplicas, err := e.client.InSyncReplicas(topic, partition)
 			if err != nil {
 				klog.Errorf("Cannot get in-sync replicas of topic %s partition %d: %v", topic, partition, err)
+				if topicGone(err) {
+					continue topicLoop
+				}
 			} else {
 				ch <- prometheus.MustNewConstMetric(
 					topicPartitionInSyncReplicas, prometheus.GaugeValue, float64(len(inSyncReplicas)), topic, strconv.FormatInt(int64(partition), 10),
@@ -1107,19 +1143,26 @@ func main() {
 	kingpin.HelpFlag.Short('h')
 	kingpin.Parse()
 
-	labels := make(map[string]string)
-
-	// Protect against empty labels
-	if opts.labels != "" {
-		for _, label := range strings.Split(opts.labels, ",") {
-			splitted := strings.Split(label, "=")
-			if len(splitted) >= 2 {
-				labels[splitted[0]] = splitted[1]
-			}
-		}
-	}
+	labels := parseLabels(opts.labels)
 
 	setup(*listenAddress, *metricsPath, *topicFilter, *topicExclude, *groupFilter, *groupExclude, *logSarama, opts, labels)
+}
+
+// parseLabels parses the --kafka.labels value, a comma separated list of
+// name=value pairs. Only the first "=" separates the name from the value, so
+// values may contain "=". Entries without "=" are ignored.
+func parseLabels(s string) map[string]string {
+	labels := make(map[string]string)
+	if s == "" {
+		return labels
+	}
+	for _, label := range strings.Split(s, ",") {
+		name, value, ok := strings.Cut(label, "=")
+		if ok {
+			labels[name] = value
+		}
+	}
+	return labels
 }
 
 func newHTTPHandler(metricsPath string, metricsHandler http.Handler) http.Handler {
@@ -1296,7 +1339,9 @@ func setup(
 		certPool := x509.NewCertPool()
 		if opts.serverTlsCAFile != "" {
 			if caCert, err := os.ReadFile(opts.serverTlsCAFile); err == nil {
-				certPool.AppendCertsFromPEM(caCert)
+				if !certPool.AppendCertsFromPEM(caCert) {
+					klog.Errorf("no PEM certificates found in server.tls.ca-file %q", opts.serverTlsCAFile)
+				}
 			} else {
 				klog.Error("error reading server ca")
 			}
