@@ -56,7 +56,17 @@ func TestNegativeLagRefreshOnFilteredTopic(t *testing.T) {
 	})
 
 	broker.SetHandlerByMap(map[string]sarama.MockResponse{
-		"ApiVersionsRequest": sarama.NewMockApiVersionsResponse(t),
+		// sarama >= 1.60 refuses to send any API the broker did not advertise, and
+		// the mock advertises only Produce and Fetch by default.
+		"ApiVersionsRequest": sarama.NewMockApiVersionsResponse(t).SetApiKeys([]sarama.ApiVersionsResponseKey{
+			{ApiKey: 2, MaxVersion: 20},  // ListOffsets
+			{ApiKey: 3, MaxVersion: 20},  // Metadata
+			{ApiKey: 9, MaxVersion: 20},  // OffsetFetch
+			{ApiKey: 10, MaxVersion: 20}, // FindCoordinator
+			{ApiKey: 15, MaxVersion: 20}, // DescribeGroups
+			{ApiKey: 16, MaxVersion: 20}, // ListGroups
+			{ApiKey: 18, MaxVersion: 20}, // ApiVersions
+		}),
 		"MetadataRequest": sarama.NewMockMetadataResponse(t).
 			SetController(broker.BrokerID()).
 			SetBroker(broker.Addr(), broker.BrokerID()).

@@ -88,8 +88,8 @@ type Exporter struct {
 
 // define a struct to handle the case where the lag is negative, and needs to be requested again
 type deferredGroupTask struct {
-	group  *sarama.GroupDescription
-	blocks map[string]map[int32]*sarama.OffsetFetchResponseBlock
+	groupId string
+	blocks  map[string]map[int32]*sarama.OffsetFetchResponseBlock
 }
 
 type kafkaOpts struct {
@@ -758,6 +758,7 @@ func (e *Exporter) collect(ch chan<- prometheus.Metric) {
 			klog.Errorf("Cannot describe all consumer groups on broker %s: %v", broker.Addr(), err)
 		}
 
+		for _, group := range groupInfos {
 			// calculate and export the group metrics; groups with negative lag are deferred for later processing
 			task := e.emitGroupMetric(group, broker, offset, ch)
 			if task != nil {
@@ -878,45 +879,33 @@ func (e *Exporter) collect(ch chan<- prometheus.Metric) {
 
 		// 3. iterate through all the deferred tasks again, and report the metrics using the updated offsetMap
 		for _, task := range deferredTasks {
-			e.reportGroupMetrics(task.group.GroupId, task.blocks, offset, ch)
+			e.reportGroupMetrics(task.groupId, task.blocks, offset, ch)
 		}
 		klog.V(DEBUG).Infof("Phase 3 (Refresh negative lag offsets) took %v", time.Since(phase3Start))
 	}
 }
 
-func (e *Exporter) emitGroupMetric(group *sarama.GroupDescription, broker *sarama.Broker, offsetMap map[string]map[int32]int64, ch chan<- prometheus.Metric) *deferredGroupTask {
-	// build the offset fetch request
-	offsetFetchRequest := sarama.OffsetFetchRequest{ConsumerGroup: group.GroupId, Version: e.fetchOffsetVersion()}
-	if e.offsetShowAll {
-		for topic, partitions := range offsetMap {
-			for partition := range partitions {
-				offsetFetchRequest.AddPartition(topic, partition)
-			}
-		}
-	} else {
-		for _, member := range group.Members {
-			if len(member.MemberAssignment) == 0 {
-				continue
-			}
-			assignment, err := member.GetMemberAssignment()
-			if err != nil {
-				continue
-			}
-			for topic, partitions := range assignment.Topics {
-				for _, partition := range partitions {
-					offsetFetchRequest.AddPartition(topic, partition)
-				}
-			}
-		}
-	}
-
+func (e *Exporter) emitGroupMetric(group consumerGroupInfo, broker *sarama.Broker, offsetMap map[string]map[int32]int64, ch chan<- prometheus.Metric) *deferredGroupTask {
 	ch <- prometheus.MustNewConstMetric(
 		consumergroupMembers, prometheus.GaugeValue, float64(group.memberCount), group.id,
 	)
 
+	requested := groupOffsetPartitions(group, offsetMap, e.offsetShowAll)
+	if !e.offsetShowAll && len(requested) == 0 {
+		return nil
+	}
+
+	// build the offset fetch request
+	offsetFetchRequest := sarama.OffsetFetchRequest{ConsumerGroup: group.id, Version: e.fetchOffsetVersion()}
+	for topic, topicPartitions := range requested {
+		for _, partition := range topicPartitions {
+			offsetFetchRequest.AddPartition(topic, partition)
+		}
+	}
+
 	offsetFetchResponse, err := broker.FetchOffset(&offsetFetchRequest)
 	if err != nil {
-		klog.Errorf("Cannot get offset of group %s: %v", group.GroupId, err)
+		klog.Errorf("Cannot get offset of group %s: %v", group.id, err)
 		return nil
 	}
 
@@ -939,13 +928,13 @@ func (e *Exporter) emitGroupMetric(group *sarama.GroupDescription, broker *saram
 	if hasNegativeLag {
 		// 发现负 Lag，返回任务供后续批量处理
 		return &deferredGroupTask{
-			group:  group,
-			blocks: offsetFetchResponse.Blocks,
+			groupId: group.id,
+			blocks:  offsetFetchResponse.Blocks,
 		}
 	}
 
 	// 如果没有负 Lag，执行监控上报逻辑
-	e.reportGroupMetrics(group.GroupId, offsetFetchResponse.Blocks, offsetMap, ch)
+	e.reportGroupMetrics(group.id, offsetFetchResponse.Blocks, offsetMap, ch)
 	return nil
 }
 
