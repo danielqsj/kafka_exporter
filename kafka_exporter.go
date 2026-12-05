@@ -737,9 +737,16 @@ func (e *Exporter) collect(ch chan<- prometheus.Metric) {
 	groupMetrics := &metricSink{ch: ch}
 	defer groupMetrics.close()
 
-	// broker should be opened before calling this function
 	getConsumerGroupMetrics := func(broker *sarama.Broker) {
 		defer wg.Done()
+
+		// client.Brokers() also returns the brokers nothing has talked to yet, such as
+		// one that leads no partition. Without a connection, ListGroups fails and the
+		// groups that broker coordinates are missing from the scrape.
+		if err := broker.Open(e.client.Config()); err != nil && err != sarama.ErrAlreadyConnected {
+			klog.Errorf("Cannot connect to broker %d: %v", broker.ID(), err)
+			return
+		}
 
 		version := e.client.Config().Version
 		groups, err := broker.ListGroups(newListGroupsRequest(version))
