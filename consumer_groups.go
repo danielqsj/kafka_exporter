@@ -3,7 +3,10 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"sort"
+	"syscall"
 
 	"github.com/IBM/sarama"
 	"k8s.io/klog/v2"
@@ -221,4 +224,9 @@ func groupOffsetPartitions(group consumerGroupInfo, offsetMap map[string]map[int
 	}
 
 	return partitions
+}
+
+func isClosedConnection(err error) bool {
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, net.ErrClosed)
 }

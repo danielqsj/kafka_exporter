@@ -742,6 +742,15 @@ func (e *Exporter) collect(ch chan<- prometheus.Metric) {
 
 		version := e.client.Config().Version
 		groups, err := broker.ListGroups(newListGroupsRequest(version))
+		if isClosedConnection(err) {
+			// sarama dropped the connection the server closed; reconnect once
+			klog.V(DEBUG).Infof("Reconnecting to broker %d after: %v", broker.ID(), err)
+			if err := broker.Open(e.client.Config()); err != nil && err != sarama.ErrAlreadyConnected {
+				klog.Errorf("Cannot connect to broker %d: %v", broker.ID(), err)
+				return
+			}
+			groups, err = broker.ListGroups(newListGroupsRequest(version))
+		}
 		if err != nil {
 			klog.Errorf("Cannot get consumer group: %v", err)
 			return
