@@ -197,6 +197,10 @@ kafka_broker_info{address="b-3.kafka-example.org:9092",id="3"} 3
 
 Describe all topics.
 
+Enabling `--topic.config` additionally requires the DescribeConfigs permission on the selected topics. The ordinary
+Describe permission does not grant access to topic configurations. Without it the exporter logs an error and
+skips the affected topics, the scrape itself does not fail and the `kafka_topic_config` metrics are missing.
+
 **Metrics details**
 
 | Name                                               | Exposed information                                |
@@ -261,9 +265,17 @@ kafka_topic_config{config="retention.ms",topic="__consumer_offsets"} 6.048e+08
 kafka_topic_config_info{config="cleanup.policy",topic="__consumer_offsets",value="compact"} 1
 ```
 
-The configs are read with one `DescribeConfigs` request per 100 topics on each scrape, and the number of series
-is the number of topics times the number of configs listed in `--topic.config`. The effective value is exported,
-including broker defaults, so a topic without an override reports the broker setting.
+For every selected topic the exporter requests **all** its configurations from the broker and then filters the result
+locally, so only the names listed in `--topic.config` are exported. The configurations are read on each scrape, in
+`DescribeConfigs` requests of up to 100 topics, without a separate refresh interval or a cache between scrapes.
+Listing fewer names reduces the number of exported series, but not the amount of configuration fetched from Kafka.
+
+The effective value is exported, including broker defaults, so a topic without an override reports the broker setting.
+
+The number of series is the number of topics times the number of configs listed in `--topic.config` only when every
+requested configuration is available and exportable. Fewer series are exported when a value is sensitive or empty,
+when the broker does not return the configuration (for example, it does not exist in this Kafka version), or when
+the query fails. A missing series must not be read as a configuration value of zero.
 
 ### Consumer Groups
 
