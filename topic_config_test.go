@@ -195,3 +195,79 @@ func TestCollectTopicConfigsSurvivesRequestError(t *testing.T) {
 		t.Errorf("got %d metrics after %d calls, want 1 metric from the second of 2 calls", len(got), calls)
 	}
 }
+
+type descCollector struct{ descs []*prometheus.Desc }
+
+func (c descCollector) Describe(ch chan<- *prometheus.Desc) {
+	for _, d := range c.descs {
+		ch <- d
+	}
+}
+
+func (c descCollector) Collect(chan<- prometheus.Metric) {}
+
+func describedDescs(e *Exporter) []*prometheus.Desc {
+	ch := make(chan *prometheus.Desc, 100)
+	e.Describe(ch)
+	close(ch)
+	var descs []*prometheus.Desc
+	for d := range ch {
+		if d != nil {
+			descs = append(descs, d)
+		}
+	}
+	return descs
+}
+
+func TestDescribeTopicConfigOnlyWhenEnabled(t *testing.T) {
+	initTopicConfigDescs()
+
+	disabled := describedDescs(&Exporter{})
+	if slices.Contains(disabled, topicConfig) || slices.Contains(disabled, topicConfigInfo) {
+		t.Error("topic config descriptors are described although --topic.config is not set")
+	}
+
+	enabled := describedDescs(&Exporter{topicConfigs: []string{"retention.ms"}})
+	if !slices.Contains(enabled, topicConfig) || !slices.Contains(enabled, topicConfigInfo) {
+		t.Error("topic config descriptors are not described although --topic.config is set")
+	}
+}
+
+// Labels that were valid before the topic config metrics existed must keep
+// working while the feature is off.
+func TestTopicConfigDoesNotBreakExistingLabels(t *testing.T) {
+	for _, name := range []string{"config", "value"} {
+		labels := map[string]string{name: "existing"}
+		topicConfig = prometheus.NewDesc(prometheus.BuildFQName(namespace, "topic", "config"), "config",
+			[]string{"topic", "config"}, labels)
+		topicConfigInfo = prometheus.NewDesc(prometheus.BuildFQName(namespace, "topic", "config_info"), "config_info",
+			[]string{"topic", "config", "value"}, labels)
+
+		err := prometheus.NewRegistry().Register(descCollector{describedDescs(&Exporter{})})
+		if err != nil {
+			t.Errorf("label %q: registering the exporter without --topic.config failed: %v", name, err)
+		}
+	}
+	initTopicConfigDescs()
+}
+
+func TestValidateTopicConfigLabels(t *testing.T) {
+	tests := []struct {
+		name    string
+		labels  map[string]string
+		wantErr bool
+	}{
+		{name: "no labels", labels: map[string]string{}},
+		{name: "unrelated labels", labels: map[string]string{"cluster": "prod", "env": "eu"}},
+		{name: "config label", labels: map[string]string{"config": "x"}, wantErr: true},
+		{name: "value label", labels: map[string]string{"value": "x"}, wantErr: true},
+		{name: "both labels", labels: map[string]string{"config": "x", "value": "y"}, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := validateTopicConfigLabels(tt.labels); (err != nil) != tt.wantErr {
+				t.Errorf("got error %v, wantErr %v", err, tt.wantErr)
+			}
+		})
+	}
+}

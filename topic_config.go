@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"slices"
 	"strconv"
 	"strings"
@@ -31,6 +32,19 @@ func normalizeTopicConfigs(values []string) []string {
 	}
 	slices.Sort(names)
 	return slices.Compact(names)
+}
+
+// validateTopicConfigLabels rejects --kafka.labels names that collide with the
+// variable labels of the topic config metrics, which would make Prometheus
+// refuse to register them.
+func validateTopicConfigLabels(labels map[string]string) error {
+	for _, name := range []string{"config", "value"} {
+		if _, ok := labels[name]; ok {
+			return fmt.Errorf("--kafka.labels must not contain %q when --topic.config is set: "+
+				"it is a label of kafka_topic_config and kafka_topic_config_info", name)
+		}
+	}
+	return nil
 }
 
 // collectTopicConfigs exports the configured topic configurations of the topics

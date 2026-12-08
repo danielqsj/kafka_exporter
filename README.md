@@ -138,7 +138,7 @@ This image is configurable using different flags
 | server.tls.key-file            |                | The key file for the web server                                                                                                                |
 | topic.filter                   | .*             | Regex that determines which topics to collect                                                                                                  |
 | topic.exclude                  | ^$             | Regex that determines which topics to exclude                                                                                                  |
-| topic.config                   |                | Topic configuration to export as `kafka_topic_config`, e.g. `retention.ms`. Can be repeated or comma separated. Nothing is exported when not set |
+| topic.config                   |                | Topic configuration to export as `kafka_topic_config`, e.g. `retention.ms`. Can be repeated or comma separated. Nothing is exported when not set. `config` and `value` become reserved label names, so `--kafka.labels` must not use them together with this flag |
 | group.filter                   | .*             | Regex that determines which consumer groups to collect                                                                                         |
 | group.exclude                  | ^$             | Regex that determines which consumer groups to exclude                                                                                         |
 | web.listen-address             | :9308          | Address to listen on for web interface and telemetry                                                                                           |

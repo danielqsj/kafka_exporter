@@ -449,8 +449,12 @@ func (e *Exporter) Describe(ch chan<- *prometheus.Desc) {
 	ch <- topicPartitionInSyncReplicas
 	ch <- topicPartitionUsesPreferredReplica
 	ch <- topicUnderReplicatedPartition
-	ch <- topicConfig
-	ch <- topicConfigInfo
+	// Registered only on request: the config and value labels may collide with
+	// --kafka.labels of users who do not collect topic configs.
+	if len(e.topicConfigs) > 0 {
+		ch <- topicConfig
+		ch <- topicConfigInfo
+	}
 	ch <- consumergroupCurrentOffset
 	ch <- consumergroupCurrentOffsetSum
 	ch <- consumergroupLag
@@ -1240,6 +1244,12 @@ func setup(
 
 	if logSarama {
 		sarama.Logger = log.New(os.Stdout, "[sarama] ", log.LstdFlags)
+	}
+
+	if len(normalizeTopicConfigs(opts.topicConfigs)) > 0 {
+		if err := validateTopicConfigLabels(labels); err != nil {
+			klog.Fatalln(err)
+		}
 	}
 
 	exporter, err := NewExporter(opts, topicFilter, topicExclude, groupFilter, groupExclude)
