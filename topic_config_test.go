@@ -164,8 +164,8 @@ func TestCollectTopicConfigsOnlyRequestsFilteredTopicsInBatches(t *testing.T) {
 			t.Errorf("request describes %d topics, want at most %d", len(req), topicConfigBatchSize)
 		}
 		for _, r := range req {
-			if r.Type != sarama.TopicResource || !slices.Equal(r.ConfigNames, []string{"retention.ms"}) {
-				t.Errorf("unexpected resource %+v, want a topic limited to retention.ms", r)
+			if r.Type != sarama.TopicResource || len(r.ConfigNames) != 0 {
+				t.Errorf("unexpected resource %+v, want a topic resource without ConfigNames", r)
 			}
 		}
 	}

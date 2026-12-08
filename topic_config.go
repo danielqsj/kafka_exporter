@@ -62,10 +62,12 @@ func (e *Exporter) collectTopicConfigs(ch chan<- prometheus.Metric, topics []str
 	for batch := range slices.Chunk(selected, topicConfigBatchSize) {
 		resources := make([]*sarama.ConfigResource, 0, len(batch))
 		for _, topic := range batch {
+			// All configs are requested and filtered in emitTopicConfig. Asking the
+			// broker for specific names is not portable: Kafka up to 2.7 answers
+			// success with no configs at all when more than one name is requested.
 			resources = append(resources, &sarama.ConfigResource{
-				Type:        sarama.TopicResource,
-				Name:        topic,
-				ConfigNames: e.topicConfigs,
+				Type: sarama.TopicResource,
+				Name: topic,
 			})
 		}
 
