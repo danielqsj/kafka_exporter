@@ -79,7 +79,7 @@ func TestClassicGroupInfoDecodesAssignments(t *testing.T) {
 		},
 	}
 
-	groupInfo, err := classicGroupInfoFromDescription(group)
+	groupInfo, err := classicGroupInfoFromDescription(group, true)
 	if err != nil {
 		t.Fatalf("classicGroupInfoFromDescription() returned error: %v", err)
 	}
@@ -91,6 +91,51 @@ func TestClassicGroupInfoDecodesAssignments(t *testing.T) {
 	want := map[string][]int32{"topic-a": {0, 2}}
 	if got := groupOffsetPartitions(groupInfo, nil, false); !reflect.DeepEqual(got, want) {
 		t.Fatalf("unexpected assignments: got %v, want %v", got, want)
+	}
+}
+
+func TestClassicGroupInfoSkipsAssignmentDecoding(t *testing.T) {
+	// Bytes that are not a consumer protocol assignment, as sent by Kafka Connect workers.
+	connectMember := &sarama.GroupMemberDescription{MemberId: "connect-1", MemberAssignment: []byte{0x00, 0x01}}
+
+	tests := []struct {
+		name         string
+		protocolType string
+		decode       bool
+	}{
+		{name: "non-consumer protocol", protocolType: "connect", decode: true},
+		{name: "schema registry protocol", protocolType: "sr", decode: true},
+		{name: "assignments not needed", protocolType: "consumer", decode: false},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			group := &sarama.GroupDescription{
+				GroupId:      "kafka-connect",
+				ProtocolType: test.protocolType,
+				Members:      map[string]*sarama.GroupMemberDescription{"connect-1": connectMember},
+			}
+
+			groupInfo, err := classicGroupInfoFromDescription(group, test.decode)
+			if err != nil {
+				t.Fatalf("classicGroupInfoFromDescription() returned error: %v", err)
+			}
+			if groupInfo.memberCount != 1 {
+				t.Fatalf("unexpected member count %d", groupInfo.memberCount)
+			}
+			if len(groupInfo.currentAssignments) != 0 {
+				t.Fatalf("unexpected assignments %v", groupInfo.currentAssignments)
+			}
+		})
+	}
+
+	group := &sarama.GroupDescription{
+		GroupId:      "consumer-group",
+		ProtocolType: "consumer",
+		Members:      map[string]*sarama.GroupMemberDescription{"connect-1": connectMember},
+	}
+	if _, err := classicGroupInfoFromDescription(group, true); err == nil {
+		t.Fatal("expected a decode error for a malformed consumer protocol assignment")
 	}
 }
 
@@ -204,7 +249,7 @@ func TestDescribeGroupsByTypeRoutesByGroupType(t *testing.T) {
 		"kip-848-group": {GroupType: modernConsumerGroupType},
 		"classic-group": {GroupType: "classic"},
 	}
-	groupInfos, err := describeGroupsByType(broker, []string{"kip-848-group", "classic-group"}, groupData, sarama.V4_0_0_0)
+	groupInfos, err := describeGroupsByType(broker, []string{"kip-848-group", "classic-group"}, groupData, sarama.V4_0_0_0, true)
 	if err != nil {
 		t.Fatalf("describeGroupsByType() returned error: %v", err)
 	}
@@ -253,7 +298,7 @@ func TestDescribeGroupsByTypeKafka37KeepsClassicPath(t *testing.T) {
 	})
 
 	broker := openGroupTestBroker(t, mock, sarama.V3_7_0_0)
-	groupInfos, err := describeGroupsByType(broker, []string{"classic-group"}, nil, sarama.V3_7_0_0)
+	groupInfos, err := describeGroupsByType(broker, []string{"classic-group"}, nil, sarama.V3_7_0_0, true)
 	if err != nil {
 		t.Fatalf("describeGroupsByType() returned error: %v", err)
 	}
@@ -286,7 +331,7 @@ func TestDescribeGroupsByTypePreservesPerGroupErrors(t *testing.T) {
 	groupData := map[string]sarama.GroupData{
 		"denied-group": {GroupType: modernConsumerGroupType},
 	}
-	groupInfos, err := describeGroupsByType(broker, []string{"denied-group"}, groupData, sarama.V4_0_0_0)
+	groupInfos, err := describeGroupsByType(broker, []string{"denied-group"}, groupData, sarama.V4_0_0_0, true)
 	if !errors.Is(err, sarama.ErrGroupAuthorizationFailed) {
 		t.Fatalf("expected group authorization error, got %v", err)
 	}
@@ -307,7 +352,7 @@ func TestDescribeClassicGroupsSkipsDeadGroup(t *testing.T) {
 	})
 
 	broker := openGroupTestBroker(t, mock, sarama.V4_0_0_0)
-	groupInfos, err := describeClassicGroups(broker, []string{"missing-group"})
+	groupInfos, err := describeClassicGroups(broker, []string{"missing-group"}, true)
 	if err == nil || !strings.Contains(err.Error(), "is dead") {
 		t.Fatalf("expected dead group error, got %v", err)
 	}
