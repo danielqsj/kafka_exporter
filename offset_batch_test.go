@@ -175,7 +175,7 @@ func TestGroupLagFetchesNewestOffsetsPerLeaderBroker(t *testing.T) {
 		offsetMap["t"][p] = 0
 	}
 	ch := make(chan prometheus.Metric, 1000)
-	e.emitGroupMetrics(consumerGroupInfo{id: "g"}, sarama.NewBroker(c.brokers[0].Addr()), offsetMap, ch)
+	e.emitGroupMetrics(consumerGroupInfo{id: "g"}, sarama.NewBroker(c.brokers[0].Addr()), offsetMap, func(m prometheus.Metric) { ch <- m })
 	metrics := drain(ch)
 
 	if got := len(c.offsetRequests(t)); got != len(c.brokers) {
@@ -389,7 +389,7 @@ func TestGroupLagAsksTheRefreshedLeaderAgain(t *testing.T) {
 	client, brokers := newMovedLeaderCluster(t)
 	e := &Exporter{client: client, offsetShowAll: true}
 	ch := make(chan prometheus.Metric, 100)
-	e.emitGroupMetrics(consumerGroupInfo{id: "g"}, sarama.NewBroker(brokers[0].Addr()), map[string]map[int32]int64{"t": {0: 0}}, ch)
+	e.emitGroupMetrics(consumerGroupInfo{id: "g"}, sarama.NewBroker(brokers[0].Addr()), map[string]map[int32]int64{"t": {0: 0}}, func(m prometheus.Metric) { ch <- m })
 	metrics := drain(ch)
 
 	if got := gaugesByPartition(t, metrics, consumergroupLag); got["0"] != 2 {
@@ -488,7 +488,7 @@ func TestGroupLagSkipsATopicDeletedAfterAnotherError(t *testing.T) {
 	client, mock, _ := newStaleLeaderCluster(t, 2, func(*sarama.MockMetadataResponse) {})
 	e := &Exporter{client: client, offsetShowAll: true}
 	ch := make(chan prometheus.Metric, 100)
-	e.emitGroupMetrics(consumerGroupInfo{id: "g"}, sarama.NewBroker(mock.Addr()), map[string]map[int32]int64{"t": {0: 10, 1: 10}}, ch)
+	e.emitGroupMetrics(consumerGroupInfo{id: "g"}, sarama.NewBroker(mock.Addr()), map[string]map[int32]int64{"t": {0: 10, 1: 10}}, func(m prometheus.Metric) { ch <- m })
 
 	var offsets, lag, lagSums int
 	for _, m := range drain(ch) {
@@ -583,7 +583,7 @@ func TestGroupLagSkipsLeaderlessPartitionsWithoutRefreshing(t *testing.T) {
 		offsetMap["t"][p] = 10
 	}
 	ch := make(chan prometheus.Metric, 1000)
-	e.emitGroupMetrics(consumerGroupInfo{id: "g"}, sarama.NewBroker(mock.Addr()), offsetMap, ch)
+	e.emitGroupMetrics(consumerGroupInfo{id: "g"}, sarama.NewBroker(mock.Addr()), offsetMap, func(m prometheus.Metric) { ch <- m })
 	metrics := drain(ch)
 
 	// the group was read, so its partitions reached the leader check
@@ -1073,7 +1073,7 @@ func TestGroupLagSkipsATopicAnotherGroupFoundDeleted(t *testing.T) {
 		offsetShowAll: true,
 	}
 	ch := make(chan prometheus.Metric, 100)
-	e.emitGroupMetricsIn(meta, consumerGroupInfo{id: "g"}, sarama.NewBroker(coordinator.Addr()), map[string]map[int32]int64{"t": {0: 10}}, ch)
+	e.emitGroupMetricsIn(meta, consumerGroupInfo{id: "g"}, sarama.NewBroker(coordinator.Addr()), map[string]map[int32]int64{"t": {0: 10}}, func(m prometheus.Metric) { ch <- m })
 
 	var offsets, lag, lagSums int
 	for _, m := range drain(ch) {
@@ -1647,7 +1647,7 @@ func TestGroupLagReadsAPartitionTheCacheDoesNotKnowYet(t *testing.T) {
 	e := &Exporter{client: client, offsetShowAll: false}
 	group := consumerGroupInfo{id: "g", memberCount: 1, currentAssignments: map[string]map[int32]struct{}{"t": {0: {}, 1: {}}}}
 	ch := make(chan prometheus.Metric, 100)
-	e.emitGroupMetricsIn(newCollectMetadata(client), group, sarama.NewBroker(mock.Addr()), nil, ch)
+	e.emitGroupMetricsIn(newCollectMetadata(client), group, sarama.NewBroker(mock.Addr()), nil, func(m prometheus.Metric) { ch <- m })
 
 	metrics := drain(ch)
 	if got := gaugesByPartition(t, metrics, consumergroupLag); len(got) != 2 || got["1"] != 5 {
@@ -1701,7 +1701,7 @@ func TestGroupLagRefreshesOnceForPartitionsMetadataNeverLists(t *testing.T) {
 	assigned := map[int32]struct{}{0: {}, 1: {}, 2: {}, 3: {}}
 	group := consumerGroupInfo{id: "g", memberCount: 1, currentAssignments: map[string]map[int32]struct{}{"t": assigned}}
 	ch := make(chan prometheus.Metric, 100)
-	e.emitGroupMetricsIn(newCollectMetadata(client), group, sarama.NewBroker(mock.Addr()), nil, ch)
+	e.emitGroupMetricsIn(newCollectMetadata(client), group, sarama.NewBroker(mock.Addr()), nil, func(m prometheus.Metric) { ch <- m })
 
 	if got := gaugesByPartition(t, drain(ch), consumergroupLag); len(got) != 2 {
 		t.Errorf("lag by partition %v, want partitions 0 and 1 only", got)
@@ -1735,7 +1735,7 @@ func TestGroupLagDoesNotReadPartitionsOfAnUnknownTopic(t *testing.T) {
 	e := &Exporter{client: client, offsetShowAll: false}
 	group := consumerGroupInfo{id: "g", memberCount: 1, currentAssignments: map[string]map[int32]struct{}{"gone": {0: {}}}}
 	ch := make(chan prometheus.Metric, 100)
-	e.emitGroupMetricsIn(newCollectMetadata(client), group, sarama.NewBroker(mock.Addr()), nil, ch)
+	e.emitGroupMetricsIn(newCollectMetadata(client), group, sarama.NewBroker(mock.Addr()), nil, func(m prometheus.Metric) { ch <- m })
 	drain(ch)
 
 	if got := metadataRequestsFor(mock, "gone"); got != 2 {
@@ -1782,7 +1782,7 @@ func TestLeaderCheckRefreshUpdatesTheKnownPartitions(t *testing.T) {
 	e := &Exporter{client: client, offsetShowAll: false}
 	group := consumerGroupInfo{id: "g", memberCount: 1, currentAssignments: map[string]map[int32]struct{}{"t": {0: {}, 1: {}, 2: {}}}}
 	ch := make(chan prometheus.Metric, 100)
-	e.emitGroupMetricsIn(newCollectMetadata(client), group, sarama.NewBroker(mock.Addr()), nil, ch)
+	e.emitGroupMetricsIn(newCollectMetadata(client), group, sarama.NewBroker(mock.Addr()), nil, func(m prometheus.Metric) { ch <- m })
 
 	if got := gaugesByPartition(t, drain(ch), consumergroupLag); len(got) != 1 || got["0"] != 5 {
 		t.Errorf("lag by partition %v, want 5 for partition 0 only", got)
