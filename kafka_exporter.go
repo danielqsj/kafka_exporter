@@ -790,7 +790,7 @@ func (e *Exporter) collect(ch chan<- prometheus.Metric) {
 				groupIds = append(groupIds, groupId)
 			}
 		}
-		groupInfos, err := describeGroupsByType(broker, groupIds, groups.GroupsData, version)
+		groupInfos, err := describeGroupsByType(broker, groupIds, groups.GroupsData, version, !e.offsetShowAll)
 		if err != nil {
 			klog.Errorf("Cannot describe all consumer groups on broker %s: %v", broker.Addr(), err)
 		}
