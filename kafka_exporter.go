@@ -57,6 +57,8 @@ var (
 	topicPartitionInSyncReplicas       *prometheus.Desc
 	topicPartitionUsesPreferredReplica *prometheus.Desc
 	topicUnderReplicatedPartition      *prometheus.Desc
+	topicConfig                        *prometheus.Desc
+	topicConfigInfo                    *prometheus.Desc
 	consumergroupCurrentOffset         *prometheus.Desc
 	consumergroupCurrentOffsetSum      *prometheus.Desc
 	consumergroupLag                   *prometheus.Desc
@@ -87,6 +89,8 @@ type Exporter struct {
 	sgChans                 []chan<- prometheus.Metric
 	consumerGroupFetchAll   bool
 	groupMetricsTimeout     time.Duration
+	topicConfigs            []string
+	admin                   topicConfigDescriber
 	// Optional: when set, tracks in-flight emitGroupMetrics ants tasks so tests
 	// can wait for workers abandoned after group.metrics-timeout.
 	groupTaskWG *sync.WaitGroup
@@ -132,6 +136,7 @@ type kafkaOpts struct {
 	allowAutoTopicCreation   bool
 	verbosityLogLevel        int
 	groupMetricsTimeout      string
+	topicConfigs             []string
 }
 
 type MSKAccessTokenProvider struct {
@@ -387,6 +392,16 @@ func NewExporter(opts kafkaOpts, topicFilter string, topicExclude string, groupF
 		return nil, fmt.Errorf("Error Init Kafka Client: %w", err)
 	}
 
+	topicConfigs := normalizeTopicConfigs(opts.topicConfigs)
+	var admin topicConfigDescriber
+	if len(topicConfigs) > 0 {
+		clusterAdmin, err := sarama.NewClusterAdminFromClient(client)
+		if err != nil {
+			return nil, fmt.Errorf("Error Init Kafka Admin Client: %w", err)
+		}
+		admin = clusterAdmin
+	}
+
 	klog.V(TRACE).Infoln("Done Init Clients")
 	// Init our exporter.
 	return &Exporter{
@@ -408,6 +423,8 @@ func NewExporter(opts kafkaOpts, topicFilter string, topicExclude string, groupF
 		sgChans:                 []chan<- prometheus.Metric{},
 		consumerGroupFetchAll:   config.Version.IsAtLeast(sarama.V2_0_0_0),
 		groupMetricsTimeout:     groupMetricsTimeout,
+		topicConfigs:            topicConfigs,
+		admin:                   admin,
 	}, nil
 }
 
@@ -435,6 +452,12 @@ func (e *Exporter) Describe(ch chan<- *prometheus.Desc) {
 	ch <- topicPartitionInSyncReplicas
 	ch <- topicPartitionUsesPreferredReplica
 	ch <- topicUnderReplicatedPartition
+	// Registered only on request: the config and value labels may collide with
+	// --kafka.labels of users who do not collect topic configs.
+	if len(e.topicConfigs) > 0 {
+		ch <- topicConfig
+		ch <- topicConfigInfo
+	}
 	ch <- consumergroupCurrentOffset
 	ch <- consumergroupCurrentOffsetSum
 	ch <- consumergroupLag
@@ -723,6 +746,12 @@ func (e *Exporter) collect(ch chan<- prometheus.Metric) {
 		}
 	}
 
+	if len(e.topicConfigs) > 0 {
+		now = time.Now()
+		e.collectTopicConfigs(ch, topics)
+		klog.V(DEBUG).Infof("Took %v to get topic configs", time.Since(now))
+	}
+
 	pool, err := ants.NewPool(e.groupWorkers)
 	if err != nil {
 		klog.Errorf("Cannot create pool: %v", err)
@@ -750,6 +779,15 @@ func (e *Exporter) collect(ch chan<- prometheus.Metric) {
 
 		version := e.client.Config().Version
 		groups, err := broker.ListGroups(newListGroupsRequest(version))
+		if isClosedConnection(err) {
+			// sarama dropped the connection the server closed; reconnect once
+			klog.V(DEBUG).Infof("Reconnecting to broker %d after: %v", broker.ID(), err)
+			if err := broker.Open(e.client.Config()); err != nil && err != sarama.ErrAlreadyConnected {
+				klog.Errorf("Cannot connect to broker %d: %v", broker.ID(), err)
+				return
+			}
+			groups, err = broker.ListGroups(newListGroupsRequest(version))
+		}
 		if err != nil {
 			klog.Errorf("Cannot get consumer group: %v", err)
 			return
@@ -1073,6 +1111,7 @@ func main() {
 	toFlagIntVar("group.workers", "Number of consumer group workers", 100, "100", &opts.groupWorkers)
 	toFlagBoolVar("kafka.allow-auto-topic-creation", "If true, the broker may auto-create topics that we requested which do not already exist, default is false.", false, "false", &opts.allowAutoTopicCreation)
 	toFlagIntVar("verbosity", "Verbosity log level", 0, "0", &opts.verbosityLogLevel)
+	toFlagStringsVar("topic.config", "Topic configuration to export as kafka_topic_config, e.g. retention.ms. Can be repeated. Nothing is exported when not set.", "", &opts.topicConfigs)
 	toFlagStringVar("group.metrics.timeout", "Timeout for emitting consumer group metrics", "5m", &opts.groupMetricsTimeout)
 
 	plConfig := plog.Config{}
@@ -1212,6 +1251,18 @@ func setup(
 		[]string{"topic", "partition"}, labels,
 	)
 
+	topicConfig = prometheus.NewDesc(
+		prometheus.BuildFQName(namespace, "topic", "config"),
+		"Value of a numeric Topic configuration, e.g. retention.ms",
+		[]string{"topic", "config"}, labels,
+	)
+
+	topicConfigInfo = prometheus.NewDesc(
+		prometheus.BuildFQName(namespace, "topic", "config_info"),
+		"Value of a non-numeric Topic configuration, e.g. cleanup.policy",
+		[]string{"topic", "config", "value"}, labels,
+	)
+
 	consumergroupCurrentOffset = prometheus.NewDesc(
 		prometheus.BuildFQName(namespace, "consumergroup", "current_offset"),
 		"Current Offset of a ConsumerGroup at Topic/Partition",
@@ -1250,6 +1301,12 @@ func setup(
 
 	if logSarama {
 		sarama.Logger = log.New(os.Stdout, "[sarama] ", log.LstdFlags)
+	}
+
+	if len(normalizeTopicConfigs(opts.topicConfigs)) > 0 {
+		if err := validateTopicConfigLabels(labels); err != nil {
+			klog.Fatalln(err)
+		}
 	}
 
 	exporter, err := NewExporter(opts, topicFilter, topicExclude, groupFilter, groupExclude)

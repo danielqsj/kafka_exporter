@@ -138,6 +138,7 @@ This image is configurable using different flags
 | server.tls.key-file            |                | The key file for the web server                                                                                                                |
 | topic.filter                   | .*             | Regex that determines which topics to collect                                                                                                  |
 | topic.exclude                  | ^$             | Regex that determines which topics to exclude                                                                                                  |
+| topic.config                   |                | Topic configuration to export as `kafka_topic_config`, e.g. `retention.ms`. Can be repeated or comma separated. Nothing is exported when not set. `config` and `value` become reserved label names, so `--kafka.labels` must not use them together with this flag |
 | group.filter                   | .*             | Regex that determines which consumer groups to collect                                                                                         |
 | group.exclude                  | ^$             | Regex that determines which consumer groups to exclude                                                                                         |
 | web.listen-address             | :9308          | Address to listen on for web interface and telemetry                                                                                           |
@@ -196,6 +197,10 @@ kafka_broker_info{address="b-3.kafka-example.org:9092",id="3"} 3
 
 Describe all topics.
 
+Enabling `--topic.config` additionally requires the DescribeConfigs permission on the selected topics. The ordinary
+Describe permission does not grant access to topic configurations. Without it the exporter logs an error and
+skips the affected topics, the scrape itself does not fail and the `kafka_topic_config` metrics are missing.
+
 **Metrics details**
 
 | Name                                               | Exposed information                                |
@@ -208,6 +213,8 @@ Describe all topics.
 | `kafka_topic_partition_leader_is_preferred`        | 1 if Topic/Partition is using the Preferred Broker  |
 | `kafka_topic_partition_replicas`                   | Number of Replicas for this Topic/Partition         |
 | `kafka_topic_partition_under_replicated_partition` | 1 if Topic/Partition is under Replicated            |
+| `kafka_topic_config`                               | Value of a numeric Topic configuration, one series per topic and `config` (only for configs set with `--topic.config`) |
+| `kafka_topic_config_info`                          | Non-numeric Topic configuration such as `cleanup.policy`, the value is in the `value` label and the series is always 1 |
 
 **Metrics output example**
 
@@ -244,6 +251,31 @@ kafka_topic_partition_replicas{partition="0",topic="__consumer_offsets"} 3
 # TYPE kafka_topic_partition_under_replicated_partition gauge
 kafka_topic_partition_under_replicated_partition{partition="0",topic="__consumer_offsets"} 0
 ```
+
+With `--topic.config=retention.ms --topic.config=retention.bytes --topic.config=cleanup.policy`:
+
+```txt
+# HELP kafka_topic_config Value of a numeric Topic configuration, e.g. retention.ms
+# TYPE kafka_topic_config gauge
+kafka_topic_config{config="retention.bytes",topic="__consumer_offsets"} -1
+kafka_topic_config{config="retention.ms",topic="__consumer_offsets"} 6.048e+08
+
+# HELP kafka_topic_config_info Value of a non-numeric Topic configuration, e.g. cleanup.policy
+# TYPE kafka_topic_config_info gauge
+kafka_topic_config_info{config="cleanup.policy",topic="__consumer_offsets",value="compact"} 1
+```
+
+For every selected topic the exporter requests **all** its configurations from the broker and then filters the result
+locally, so only the names listed in `--topic.config` are exported. The configurations are read on each scrape, in
+`DescribeConfigs` requests of up to 100 topics, without a separate refresh interval or a cache between scrapes.
+Listing fewer names reduces the number of exported series, but not the amount of configuration fetched from Kafka.
+
+The effective value is exported, including broker defaults, so a topic without an override reports the broker setting.
+
+The number of series is the number of topics times the number of configs listed in `--topic.config` only when every
+requested configuration is available and exportable. Fewer series are exported when a value is sensitive or empty,
+when the broker does not return the configuration (for example, it does not exist in this Kafka version), or when
+the query fails. A missing series must not be read as a configuration value of zero.
 
 ### Consumer Groups
 
