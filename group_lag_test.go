@@ -7,6 +7,7 @@ import (
 
 	"github.com/IBM/sarama"
 	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 )
 
 // A group's offsets for a topic deleted after the topic walk must not cost a
@@ -139,4 +140,84 @@ func initGroupMetricDescs() {
 	consumergroupLag = desc("consumergroup_lag", "consumergroup", "topic", "partition")
 	consumergroupLagSum = desc("consumergroup_lag_sum", "consumergroup", "topic")
 	consumergroupMembers = desc("consumergroup_members", "consumergroup")
+}
+
+// A consumer that commits between the read of the newest offset and the read of
+// its own offsets is ahead of the newest offset we hold. Its lag is 0, never
+// negative, and it must not pull the topic's lag sum down. A partition without
+// a committed offset keeps reporting -1.
+func TestGroupLagIsNotNegative(t *testing.T) {
+	initGroupMetricDescs()
+
+	mock := sarama.NewMockBroker(t, 0)
+	t.Cleanup(mock.Close)
+
+	metadata := sarama.NewMockMetadataResponse(t).SetBroker(mock.Addr(), mock.BrokerID())
+	for p := int32(0); p < 4; p++ {
+		metadata.SetLeader("target", p, mock.BrokerID())
+	}
+	mock.SetHandlerByMap(map[string]sarama.MockResponse{"MetadataRequest": metadata})
+
+	config := sarama.NewConfig()
+	config.ApiVersionsRequest = false
+	client, err := sarama.NewClient([]string{mock.Addr()}, config)
+	if err != nil {
+		t.Fatalf("create client: %v", err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+
+	// The newest offset of every partition is 10.
+	offsets := sarama.NewMockOffsetResponse(t)
+	groupOffsets := sarama.NewMockOffsetFetchResponse(t)
+	offsetMap := map[string]map[int32]int64{"target": {}}
+	// partition -> committed offset: caught up, ahead by 1, ahead by 2, behind by 6.
+	committed := map[int32]int64{0: 10, 1: 11, 2: 12, 3: 4}
+	for p, c := range committed {
+		offsets.SetOffset("target", p, sarama.OffsetNewest, 10)
+		groupOffsets.SetOffset("g", "target", p, c, "", sarama.ErrNoError)
+		offsetMap["target"][p] = 10
+	}
+	mock.SetHandlerByMap(map[string]sarama.MockResponse{
+		"MetadataRequest":    metadata,
+		"OffsetRequest":      offsets,
+		"OffsetFetchRequest": groupOffsets,
+	})
+
+	e := &Exporter{client: client, offsetShowAll: true}
+	ch := make(chan prometheus.Metric, 100)
+	e.emitGroupMetrics(consumerGroupInfo{id: "g"}, sarama.NewBroker(mock.Addr()), offsetMap, func(m prometheus.Metric) { ch <- m })
+	close(ch)
+
+	lags := map[string]float64{}
+	var lagSum float64
+	var sums int
+	for m := range ch {
+		var out dto.Metric
+		if err := m.Write(&out); err != nil {
+			t.Fatalf("write metric: %v", err)
+		}
+		switch m.Desc() {
+		case consumergroupLag:
+			for _, l := range out.Label {
+				if l.GetName() == "partition" {
+					lags[l.GetValue()] = out.Gauge.GetValue()
+				}
+			}
+		case consumergroupLagSum:
+			sums++
+			lagSum = out.Gauge.GetValue()
+		}
+	}
+	want := map[string]float64{"0": 0, "1": 0, "2": 0, "3": 6}
+	if len(lags) != len(want) {
+		t.Fatalf("got lag for partitions %v, want %v", lags, want)
+	}
+	for p, w := range want {
+		if got := lags[p]; got != w {
+			t.Errorf("partition %s: lag %v, want %v", p, got, w)
+		}
+	}
+	if sums != 1 || lagSum != 6 {
+		t.Errorf("got %d lag sum metrics with value %v, want 1 with value 6", sums, lagSum)
+	}
 }
