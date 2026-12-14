@@ -1000,6 +1000,12 @@ func (e *Exporter) emitGroupMetricsIn(meta *collectMetadata, group consumerGroup
 					}
 				}
 				lag = currentPartitionOffset - offsetFetchResponseBlock.Offset
+				// The newest offset is read before the group's committed offset. A consumer
+				// that commits in between ends up ahead of the newest offset we hold: the
+				// group has no lag, it must not be reported as a negative one.
+				if lag < 0 {
+					lag = 0
+				}
 				lagSum += lag
 			}
 
