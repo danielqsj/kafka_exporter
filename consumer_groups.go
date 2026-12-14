@@ -14,6 +14,11 @@ import (
 
 const modernConsumerGroupType = "consumer"
 
+// classicConsumerProtocolType is the protocol type of groups whose member assignment
+// uses the consumer protocol. Other embedded protocols (Kafka Connect "connect",
+// Schema Registry "sr", ...) cannot be decoded as consumer assignments.
+const classicConsumerProtocolType = "consumer"
+
 type consumerGroupInfo struct {
 	id                 string
 	memberCount        int
@@ -43,13 +48,16 @@ func newListGroupsRequest(version sarama.KafkaVersion) *sarama.ListGroupsRequest
 	return request
 }
 
-func describeGroupsByType(broker *sarama.Broker, groupIDs []string, groupData map[string]sarama.GroupData, version sarama.KafkaVersion) ([]consumerGroupInfo, error) {
+// describeGroupsByType describes the groups on the broker. Member assignments of classic
+// groups are decoded only when decodeAssignments is set, i.e. when they are used for
+// offset collection (--offset.show-all=false).
+func describeGroupsByType(broker *sarama.Broker, groupIDs []string, groupData map[string]sarama.GroupData, version sarama.KafkaVersion, decodeAssignments bool) ([]consumerGroupInfo, error) {
 	if len(groupIDs) == 0 {
 		return nil, nil
 	}
 
 	if !version.IsAtLeast(sarama.V3_8_0_0) {
-		return describeClassicGroups(broker, groupIDs)
+		return describeClassicGroups(broker, groupIDs, decodeAssignments)
 	}
 
 	var classicGroupIDs, kip848GroupIDs []string
@@ -61,7 +69,7 @@ func describeGroupsByType(broker *sarama.Broker, groupIDs []string, groupData ma
 		}
 	}
 
-	classicGroupInfos, classicErr := describeClassicGroups(broker, classicGroupIDs)
+	classicGroupInfos, classicErr := describeClassicGroups(broker, classicGroupIDs, decodeAssignments)
 	kip848GroupInfos, kip848Err := describeKIP848Groups(broker, kip848GroupIDs, version)
 
 	return append(classicGroupInfos, kip848GroupInfos...), errors.Join(classicErr, kip848Err)
@@ -124,7 +132,7 @@ func modernGroupInfoFromDescription(group sarama.ConsumerGroupDescription) consu
 	return groupInfo
 }
 
-func describeClassicGroups(broker *sarama.Broker, groupIDs []string) ([]consumerGroupInfo, error) {
+func describeClassicGroups(broker *sarama.Broker, groupIDs []string, decodeAssignments bool) ([]consumerGroupInfo, error) {
 	if len(groupIDs) == 0 {
 		return nil, nil
 	}
@@ -153,7 +161,7 @@ func describeClassicGroups(broker *sarama.Broker, groupIDs []string) ([]consumer
 			continue
 		}
 
-		groupInfo, err := classicGroupInfoFromDescription(group)
+		groupInfo, err := classicGroupInfoFromDescription(group, decodeAssignments)
 		groupInfos = append(groupInfos, groupInfo)
 		if err != nil {
 			describeErrors = append(describeErrors, err)
@@ -163,12 +171,16 @@ func describeClassicGroups(broker *sarama.Broker, groupIDs []string) ([]consumer
 	return groupInfos, errors.Join(describeErrors...)
 }
 
-func classicGroupInfoFromDescription(group *sarama.GroupDescription) (consumerGroupInfo, error) {
+func classicGroupInfoFromDescription(group *sarama.GroupDescription, decodeAssignments bool) (consumerGroupInfo, error) {
 	groupInfo := consumerGroupInfo{
 		id:                 group.GroupId,
 		memberCount:        len(group.Members),
 		currentAssignments: make(map[string]map[int32]struct{}),
 	}
+	if !decodeAssignments || (group.ProtocolType != "" && group.ProtocolType != classicConsumerProtocolType) {
+		return groupInfo, nil
+	}
+
 	var assignmentErrors []error
 
 	for memberID, member := range group.Members {
