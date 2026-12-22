@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"maps"
 	"net/http"
 	"os"
 	"regexp"
@@ -804,6 +805,10 @@ func (e *Exporter) collect(ch chan<- prometheus.Metric) {
 		}
 
 		for _, group := range groupInfos {
+			// an assignment also lists the topics the filters leave out
+			maps.DeleteFunc(group.currentAssignments, func(topic string, _ map[int32]struct{}) bool {
+				return !e.topicFilter.MatchString(topic) || e.topicExclude.MatchString(topic)
+			})
 			if e.groupTaskWG != nil {
 				e.groupTaskWG.Add(1)
 			}
