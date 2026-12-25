@@ -61,7 +61,7 @@ spec:
             {{- if .Values.kafkaExporter.sasl.enabled }}
             - --sasl.enabled
             {{- if not .Values.kafkaExporter.sasl.handshake }}
-            - --sasl.handshake=false
+            - --no-sasl.handshake
             {{- end }}
             - --sasl.username={{ .Values.kafkaExporter.sasl.username }}
             - --sasl.password={{ .Values.kafkaExporter.sasl.password }}
@@ -76,9 +76,13 @@ spec:
             {{- if .Values.kafkaExporter.tls.insecureSkipTlsVerify}}
             - --tls.insecure-skip-tls-verify
             {{- else }}
+            {{- if .Values.kafkaExporter.tls.caFile }}
             - --tls.ca-file=/etc/tls-certs/ca-file
+            {{- end }}
+            {{- if or .Values.kafkaExporter.tls.certFile .Values.kafkaExporter.tls.keyFile }}
             - --tls.cert-file=/etc/tls-certs/cert-file
             - --tls.key-file=/etc/tls-certs/key-file
+            {{- end }}
             {{- end }}
             {{- end }}
             {{- if .Values.kafkaExporter.log }}
